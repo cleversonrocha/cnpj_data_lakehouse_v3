@@ -1,10 +1,7 @@
-import os
 from pyspark import pipelines as dp
+from pyspark.sql import functions as F
 
 VOLUME_PATH = spark.conf.get("OUTPUT_FOLDER")
-
-if not VOLUME_PATH or not os.path.exists(VOLUME_PATH):
-    raise FileNotFoundError(f"O diretório configurado em OUTPUT_FOLDER não existe ou está vazio: '{VOLUME_PATH}'")
 
 COMENTARIOS_TABELAS = {
     "Empresas": "Empresas (Dados cadastrais básicos)",
@@ -31,7 +28,9 @@ def registrar_tabela_bronze(prefixo: str) -> None:
     )
     def _tabela():
         return (
-            spark.read.format("csv")
+            spark.readStream.format("cloudFiles")
+            .option("cloudFiles.format", "csv")
+            .option("cloudFiles.inferColumnTypes", "false")
             .option("header", "false")
             .option("sep", ";")
             .option("quote", '"')
@@ -40,6 +39,9 @@ def registrar_tabela_bronze(prefixo: str) -> None:
             .option("encoding", "ISO-8859-1")
             .option("pathGlobFilter", f"{prefixo}*.csv")
             .load(VOLUME_PATH)
+            .withColumn("_arquivo_origem", F.col("_metadata.file_path"))
+            .withColumn("_data_modificacao_arquivo", F.col("_metadata.file_modification_time"))
+            .withColumn("_data_ingestao", F.current_timestamp())
         )
 
 
