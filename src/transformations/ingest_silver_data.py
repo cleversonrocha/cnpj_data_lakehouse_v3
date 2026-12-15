@@ -1,109 +1,117 @@
 from pyspark import pipelines as dp
 from pyspark.sql import functions as F
 
+bronze_schema = spark.conf.get("BRONZE_SCHEMA")
+silver_schema = spark.conf.get("SILVER_SCHEMA")
 
-@dp.table(
-    name="motivos",
-    comment="Tabela de domínio - Motivos",
-    table_properties={"quality": "silver"},
-)
-@dp.expect_or_fail("codigo", "codigo IS NOT NULL")
-@dp.expect_or_fail("descricao", "descricao IS NOT NULL")
-def motivos():
-    return spark.read.table("bronze.motivos").select(
-        F.nullif(F.trim(F.col("_c0")), F.lit("")).cast("tinyint").alias("codigo"),
-        F.nullif(F.trim(F.col("_c1")), F.lit("")).cast("string").alias("descricao"),
+TABELAS_DOMINIO = {
+    "cnaes": {"comentario": "Tabela de domínio - CNAEs com histórico (SCD Type 2)"},
+    "motivos": {"comentario": "Tabela de domínio - Motivos de situação cadastral (SCD Type 2)"},
+    "municipios": {"comentario": "Tabela de domínio - Municípios com histórico (SCD Type 2)"},
+    "naturezas": {"comentario": "Tabela de domínio - Naturezas jurídicas com histórico (SCD Type 2)"},
+    "paises": {"comentario": "Tabela de domínio - Países com histórico (SCD Type 2)"},
+    "qualificacoes": {"comentario": "Tabela de domínio - Qualificações de sócios com histórico (SCD Type 2)"},
+}
+
+
+def registrar_dominio_silver(nome: str, config: dict) -> None:
+    tabela_bronze = f"{bronze_schema}.{nome}"
+    view_limpa = f"vw_silver_{nome}_limpa"
+    tabela_silver = f"{silver_schema}.{nome}"
+
+    regras_qualidade = {
+        "codigo_nao_nulo": "codigo IS NOT NULL AND codigo != ''",
+        "descricao_nao_nulo": "descricao IS NOT NULL AND descricao != ''",
+    }
+
+    @dp.temporary_view(name=view_limpa)
+    @dp.expect_all_or_fail(regras_qualidade)
+    def _view_limpa():
+        return spark.readStream.table(tabela_bronze).select(
+            F.trim(F.col("_c0")).alias("codigo"),
+            F.trim(F.col("_c1")).alias("descricao"),
+            F.col("_data_modificacao_arquivo"),
+            F.col("_data_ingestao"),
+        )
+
+    dp.create_streaming_table(
+        name=tabela_silver,
+        comment=config["comentario"],
+        table_properties={"quality": "silver"},
+    )
+
+    dp.create_auto_cdc_flow(
+        target=tabela_silver,
+        source=view_limpa,
+        keys=["codigo"],
+        sequence_by=F.col("_data_modificacao_arquivo"),
+        stored_as_scd_type=2,
+        except_column_list=["_data_modificacao_arquivo", "_data_ingestao"],
     )
 
 
-@dp.table(
-    name="qualificacoes",
-    comment="Tabela de domínio - Qualificacoes",
-    table_properties={"quality": "silver"},
-)
-@dp.expect_or_fail("codigo", "codigo IS NOT NULL")
-@dp.expect_or_fail("descricao", "descricao IS NOT NULL")
-def qualificacoes():
-    return spark.read.table("bronze.qualificacoes").select(
-        F.nullif(F.trim(F.col("_c0")), F.lit("")).cast("tinyint").alias("codigo"),
-        F.nullif(F.trim(F.col("_c1")), F.lit("")).cast("string").alias("descricao"),
+for nome, config in sorted(TABELAS_DOMINIO.items()):
+    registrar_dominio_silver(nome, config)
+
+
+def registrar_cdc_silver(
+    nome: str,
+    comentario: str,
+    keys: list[str],
+    regras_or_fail: dict[str, str],
+    regras_warn: dict[str, str],
+    expr_select: list,
+) -> None:
+    tabela_bronze = f"{bronze_schema}.{nome}"
+    view_limpa = f"vw_silver_{nome}_limpa"
+    tabela_silver = f"{silver_schema}.{nome}"
+
+    @dp.temporary_view(name=view_limpa)
+    @dp.expect_all_or_fail(regras_or_fail)
+    @dp.expect_all(regras_warn)
+    def _view_limpa():
+        return spark.readStream.table(tabela_bronze).select(
+            *expr_select,
+            F.col("_data_modificacao_arquivo"),
+            F.col("_data_ingestao"),
+        )
+
+    dp.create_streaming_table(
+        name=tabela_silver,
+        comment=comentario,
+        table_properties={"quality": "silver"},
+    )
+
+    dp.create_auto_cdc_flow(
+        target=tabela_silver,
+        source=view_limpa,
+        keys=keys,
+        sequence_by=F.col("_data_modificacao_arquivo"),
+        stored_as_scd_type=2,
+        except_column_list=["_data_modificacao_arquivo", "_data_ingestao"],
     )
 
 
-@dp.table(
-    name="naturezas",
-    comment="Tabela de domínio - Naturezas",
-    table_properties={"quality": "silver"},
-)
-@dp.expect_or_fail("codigo", "codigo IS NOT NULL")
-@dp.expect_or_fail("descricao", "descricao IS NOT NULL")
-def naturezas():
-    return spark.read.table("bronze.naturezas").select(
-        F.nullif(F.trim(F.col("_c0")), F.lit("")).cast("smallint").alias("codigo"),
-        F.nullif(F.trim(F.col("_c1")), F.lit("")).cast("string").alias("descricao"),
-    )
-
-
-@dp.table(
-    name="paises",
-    comment="Tabela de domínio - Paises",
-    table_properties={"quality": "silver"},
-)
-@dp.expect_or_fail("codigo", "codigo IS NOT NULL")
-@dp.expect_or_fail("descricao", "descricao IS NOT NULL")
-def paises():
-    return spark.read.table("bronze.paises").select(
-        F.nullif(F.trim(F.col("_c0")), F.lit("")).cast("smallint").alias("codigo"),
-        F.nullif(F.trim(F.col("_c1")), F.lit("")).cast("string").alias("descricao"),
-    )
-
-
-@dp.table(
-    name="cnaes",
-    comment="Tabela de domínio - CNAEs",
-    table_properties={"quality": "silver"},
-)
-@dp.expect_or_fail("codigo", "codigo IS NOT NULL")
-@dp.expect_or_fail("descricao", "descricao IS NOT NULL")
-def cnaes():
-    return spark.read.table("bronze.cnaes").select(
-        F.nullif(F.trim(F.col("_c0")), F.lit("")).cast("string").alias("codigo"),
-        F.nullif(F.trim(F.col("_c1")), F.lit("")).cast("string").alias("descricao"),
-    )
-
-
-@dp.table(
-    name="municipios",
-    comment="Tabela de domínio - Municipios",
-    table_properties={"quality": "silver"},
-)
-@dp.expect_or_fail("codigo", "codigo IS NOT NULL")
-@dp.expect_or_fail("descricao", "descricao IS NOT NULL")
-def municipios():
-    return spark.read.table("bronze.municipios").select(
-        F.nullif(F.trim(F.col("_c0")), F.lit("")).cast("smallint").alias("codigo"),
-        F.nullif(F.trim(F.col("_c1")), F.lit("")).cast("string").alias("descricao"),
-    )
-
-
-@dp.table(
-    name="socios",
-    comment="Tabela de domínio - Socios",
-    table_properties={"quality": "silver"},
-)
-@dp.expect_or_fail("cnpj_basico", "cnpj_basico IS NOT NULL")
-@dp.expect_or_fail("identificador", "identificador IS NOT NULL")
-@dp.expect("nome_razao_social", "nome_razao_social IS NOT NULL")
-@dp.expect("cpf_cnpj", "cpf_cnpj IS NOT NULL")
-@dp.expect_or_fail("qualificacao", "qualificacao IS NOT NULL")
-@dp.expect_or_fail("data_entrada_sociedade", "data_entrada_sociedade IS NOT NULL")
-@dp.expect("pais", "pais IS NOT NULL")
-@dp.expect_or_fail("representante_legal", "representante_legal IS NOT NULL")
-@dp.expect("nome_do_representante", "nome_do_representante IS NOT NULL")
-@dp.expect_or_fail("qualificacao_representante", "qualificacao_representante IS NOT NULL")
-@dp.expect_or_fail("faixa_etaria_socio", "faixa_etaria_socio IS NOT NULL")
-def socios():
-    return spark.read.table("bronze.socios").select(
+registrar_cdc_silver(
+    nome="socios",
+    comentario="Tabela silver - Sócios (SCD Type 2)",
+    keys=["cnpj_basico", "cpf_cnpj", "nome_razao_social", "data_entrada_sociedade"],
+    regras_or_fail={
+        "cnpj_basico": "cnpj_basico IS NOT NULL",
+        "identificador": "identificador IS NOT NULL",
+        "qualificacao": "qualificacao IS NOT NULL",
+        "data_entrada_sociedade": "data_entrada_sociedade IS NOT NULL",
+        "representante_legal": "representante_legal IS NOT NULL",
+        "qualificacao_representante": "qualificacao_representante IS NOT NULL",
+        "faixa_etaria_socio": "faixa_etaria_socio IS NOT NULL",
+    },
+    regras_warn={
+        "nome_razao_social": "nome_razao_social IS NOT NULL",
+        "cpf_cnpj": "cpf_cnpj IS NOT NULL",
+        "pais": "pais IS NOT NULL",
+        "nome_do_representante": "nome_do_representante IS NOT NULL",
+    },
+    expr_select=[
         F.nullif(F.trim(F.col("_c0")), F.lit("")).cast("string").alias("cnpj_basico"),
         F.nullif(F.trim(F.col("_c1")), F.lit("")).cast("tinyint").alias("identificador"),
         F.nullif(F.trim(F.col("_c2")), F.lit("")).cast("string").alias("nome_razao_social"),
@@ -115,23 +123,25 @@ def socios():
         F.nullif(F.trim(F.col("_c8")), F.lit("")).cast("string").alias("nome_do_representante"),
         F.nullif(F.trim(F.col("_c9")), F.lit("")).cast("tinyint").alias("qualificacao_representante"),
         F.nullif(F.trim(F.col("_c10")), F.lit("")).cast("tinyint").alias("faixa_etaria_socio"),
-    )
-
-
-@dp.table(
-    name="simples",
-    comment="Tabela de domínio - Simples",
-    table_properties={"quality": "silver"},
+    ],
 )
-@dp.expect_or_fail("cnpj_basico", "cnpj_basico IS NOT NULL")
-@dp.expect_or_fail("opcao_simples", "opcao_simples IS NOT NULL")
-@dp.expect_or_fail("data_opcao_simples", "data_opcao_simples IS NOT NULL")
-@dp.expect("data_exclusao_simples", "data_exclusao_simples IS NOT NULL")
-@dp.expect_or_fail("opcao_mei", "opcao_mei IS NOT NULL")
-@dp.expect("data_opcao_mei", "data_opcao_mei IS NOT NULL")
-@dp.expect("data_exclusao_mei", "data_exclusao_mei IS NOT NULL")
-def simples():
-    return spark.read.table("bronze.simples").select(
+
+registrar_cdc_silver(
+    nome="simples",
+    comentario="Tabela silver - Simples (SCD Type 2)",
+    keys=["cnpj_basico"],
+    regras_or_fail={
+        "cnpj_basico": "cnpj_basico IS NOT NULL",
+        "opcao_simples": "opcao_simples IS NOT NULL",
+        "data_opcao_simples": "data_opcao_simples IS NOT NULL",
+        "opcao_mei": "opcao_mei IS NOT NULL",
+    },
+    regras_warn={
+        "data_exclusao_simples": "data_exclusao_simples IS NOT NULL",
+        "data_opcao_mei": "data_opcao_mei IS NOT NULL",
+        "data_exclusao_mei": "data_exclusao_mei IS NOT NULL",
+    },
+    expr_select=[
         F.nullif(F.trim(F.col("_c0")), F.lit("")).cast("string").alias("cnpj_basico"),
         F.nullif(F.trim(F.col("_c1")), F.lit("")).cast("string").alias("opcao_simples"),
         F.try_to_date(F.nullif(F.trim(F.col("_c2")), F.lit("")), "yyyyMMdd").alias("data_opcao_simples"),
@@ -139,23 +149,25 @@ def simples():
         F.nullif(F.trim(F.col("_c4")), F.lit("")).cast("string").alias("opcao_mei"),
         F.try_to_date(F.nullif(F.trim(F.col("_c5")), F.lit("")), "yyyyMMdd").alias("data_opcao_mei"),
         F.try_to_date(F.nullif(F.trim(F.col("_c6")), F.lit("")), "yyyyMMdd").alias("data_exclusao_mei"),
-    )
-
-
-@dp.table(
-    name="empresas",
-    comment="Tabela de domínio - Empresas",
-    table_properties={"quality": "silver"},
+    ],
 )
-@dp.expect_or_fail("cnpj_basico", "cnpj_basico IS NOT NULL")
-@dp.expect("razao_social", "razao_social IS NOT NULL")
-@dp.expect_or_fail("natureza_juridica", "natureza_juridica IS NOT NULL")
-@dp.expect_or_fail("qualificacao_responsavel", "qualificacao_responsavel IS NOT NULL")
-@dp.expect_or_fail("capital_social", "capital_social IS NOT NULL")
-@dp.expect("porte_empresa", "porte_empresa IS NOT NULL")
-@dp.expect("ente_federativo_responsavel", "ente_federativo_responsavel IS NOT NULL")
-def empresas():
-    return spark.read.table("bronze.empresas").select(
+
+registrar_cdc_silver(
+    nome="empresas",
+    comentario="Tabela silver - Empresas (SCD Type 2)",
+    keys=["cnpj_basico"],
+    regras_or_fail={
+        "cnpj_basico": "cnpj_basico IS NOT NULL",
+        "natureza_juridica": "natureza_juridica IS NOT NULL",
+        "qualificacao_responsavel": "qualificacao_responsavel IS NOT NULL",
+        "capital_social": "capital_social IS NOT NULL",
+    },
+    regras_warn={
+        "razao_social": "razao_social IS NOT NULL",
+        "porte_empresa": "porte_empresa IS NOT NULL",
+        "ente_federativo_responsavel": "ente_federativo_responsavel IS NOT NULL",
+    },
+    expr_select=[
         F.nullif(F.trim(F.col("_c0")), F.lit("")).cast("string").alias("cnpj_basico"),
         F.nullif(F.trim(F.col("_c1")), F.lit("")).cast("string").alias("razao_social"),
         F.nullif(F.trim(F.col("_c2")), F.lit("")).cast("smallint").alias("natureza_juridica"),
@@ -163,43 +175,47 @@ def empresas():
         F.expr("try_cast(nullif(replace(trim(_c4), ',', '.'), '') as decimal(15, 2))").alias("capital_social"),
         F.nullif(F.trim(F.col("_c5")), F.lit("")).cast("tinyint").alias("porte_empresa"),
         F.nullif(F.trim(F.col("_c6")), F.lit("")).cast("string").alias("ente_federativo_responsavel"),
-    )
-
-
-@dp.table(
-    name="estabelecimentos", comment="Tabela de domínio - Estabelecimentos", table_properties={"quality": "silver"}
+    ],
 )
-@dp.expect_or_fail("cnpj_basico", "cnpj_basico IS NOT NULL")
-@dp.expect_or_fail("cnpj_ordem", "cnpj_ordem IS NOT NULL")
-@dp.expect_or_fail("cnpj_dv", "cnpj_dv IS NOT NULL")
-@dp.expect_or_fail("identificador_matriz_filial", "identificador_matriz_filial IS NOT NULL")
-@dp.expect("nome_fantasia", "nome_fantasia IS NOT NULL")
-@dp.expect_or_fail("situacao_cadastral", "situacao_cadastral IS NOT NULL")
-@dp.expect("data_situacao_cadastral", "data_situacao_cadastral IS NOT NULL")
-@dp.expect_or_fail("motivo_situacao_cadastral", "motivo_situacao_cadastral IS NOT NULL")
-@dp.expect("cidade_exterior", "cidade_exterior IS NOT NULL")
-@dp.expect("pais", "pais IS NOT NULL")
-@dp.expect_or_fail("data_inicio_atividade", "data_inicio_atividade IS NOT NULL")
-@dp.expect_or_fail("cnae_fiscal_principal", "cnae_fiscal_principal IS NOT NULL")
-@dp.expect("tipo_logradouro", "tipo_logradouro IS NOT NULL")
-@dp.expect_or_fail("logradouro", "logradouro IS NOT NULL")
-@dp.expect_or_fail("numero", "numero IS NOT NULL")
-@dp.expect("complemento", "complemento IS NOT NULL")
-@dp.expect_or_fail("bairro", "bairro IS NOT NULL")
-@dp.expect("cep", "cep IS NOT NULL")
-@dp.expect_or_fail("uf", "uf IS NOT NULL")
-@dp.expect_or_fail("municipio", "municipio IS NOT NULL")
-@dp.expect("ddd_1", "ddd_1 IS NOT NULL")
-@dp.expect("telefone_1", "telefone_1 IS NOT NULL")
-@dp.expect("ddd_2", "ddd_2 IS NOT NULL")
-@dp.expect("telefone_2", "telefone_2 IS NOT NULL")
-@dp.expect("ddd_fax", "ddd_fax IS NOT NULL")
-@dp.expect("fax", "fax IS NOT NULL")
-@dp.expect("email", "email IS NOT NULL")
-@dp.expect("situacao_especial", "situacao_especial IS NOT NULL")
-@dp.expect("data_situacao_especial", "data_situacao_especial IS NOT NULL")
-def estabelecimentos():
-    return spark.read.table("bronze.estabelecimentos").select(
+
+registrar_cdc_silver(
+    nome="estabelecimentos",
+    comentario="Tabela silver - Estabelecimentos (SCD Type 2)",
+    keys=["cnpj_basico", "cnpj_ordem", "cnpj_dv"],
+    regras_or_fail={
+        "cnpj_basico": "cnpj_basico IS NOT NULL",
+        "cnpj_ordem": "cnpj_ordem IS NOT NULL",
+        "cnpj_dv": "cnpj_dv IS NOT NULL",
+        "identificador_matriz_filial": "identificador_matriz_filial IS NOT NULL",
+        "situacao_cadastral": "situacao_cadastral IS NOT NULL",
+        "motivo_situacao_cadastral": "motivo_situacao_cadastral IS NOT NULL",
+        "data_inicio_atividade": "data_inicio_atividade IS NOT NULL",
+        "cnae_fiscal_principal": "cnae_fiscal_principal IS NOT NULL",
+        "logradouro": "logradouro IS NOT NULL",
+        "numero": "numero IS NOT NULL",
+        "bairro": "bairro IS NOT NULL",
+        "uf": "uf IS NOT NULL",
+        "municipio": "municipio IS NOT NULL",
+    },
+    regras_warn={
+        "nome_fantasia": "nome_fantasia IS NOT NULL",
+        "data_situacao_cadastral": "data_situacao_cadastral IS NOT NULL",
+        "cidade_exterior": "cidade_exterior IS NOT NULL",
+        "pais": "pais IS NOT NULL",
+        "tipo_logradouro": "tipo_logradouro IS NOT NULL",
+        "complemento": "complemento IS NOT NULL",
+        "cep": "cep IS NOT NULL",
+        "ddd_1": "ddd_1 IS NOT NULL",
+        "telefone_1": "telefone_1 IS NOT NULL",
+        "ddd_2": "ddd_2 IS NOT NULL",
+        "telefone_2": "telefone_2 IS NOT NULL",
+        "ddd_fax": "ddd_fax IS NOT NULL",
+        "fax": "fax IS NOT NULL",
+        "email": "email IS NOT NULL",
+        "situacao_especial": "situacao_especial IS NOT NULL",
+        "data_situacao_especial": "data_situacao_especial IS NOT NULL",
+    },
+    expr_select=[
         F.nullif(F.trim(F.col("_c0")), F.lit("")).cast("string").alias("cnpj_basico"),
         F.nullif(F.trim(F.col("_c1")), F.lit("")).cast("string").alias("cnpj_ordem"),
         F.nullif(F.trim(F.col("_c2")), F.lit("")).cast("string").alias("cnpj_dv"),
@@ -238,4 +254,5 @@ def estabelecimentos():
         F.nullif(F.trim(F.col("_c27")), F.lit("")).cast("string").alias("email"),
         F.nullif(F.trim(F.col("_c28")), F.lit("")).cast("string").alias("situacao_especial"),
         F.expr("try_to_date(nullif(trim(_c29), ''), 'yyyyMMdd')").alias("data_situacao_especial"),
-    )
+    ],
+)

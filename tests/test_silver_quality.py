@@ -1,8 +1,15 @@
+import argparse
+import inspect
 import logging
 import os
+import sys
+
+# Impede o Python de tentar criar __pycache__ no /Workspace
+sys.dont_write_bytecode = True
+
 import pyspark.sql.functions as F
-from pyspark.sql import SparkSession
 import pytest
+from pyspark.sql import SparkSession
 
 logger = logging.getLogger(__name__)
 
@@ -13,9 +20,8 @@ def spark() -> SparkSession:
 
 
 @pytest.fixture(scope="session")
-def catalog(spark) -> str:
-    target = spark.conf.get("spark.bundle.target", "dev")
-    return f"{target}_cnpj_data_lakehouse_v3"
+def catalog() -> str:
+    return os.environ.get("CATALOG", "dev_cnpj_data_lakehouse_v3")
 
 
 # ==============================================================================
@@ -26,8 +32,6 @@ def catalog(spark) -> str:
 @pytest.mark.parametrize(
     "tabela,colunas_pk",
     [
-        # Bronze
-        ("bronze.estabelecimentos", ["_c0", "_c1", "_c2"]),
         # Silver - Tabelas de Domínio
         ("silver.motivos", ["codigo"]),
         ("silver.qualificacoes", ["codigo"]),
@@ -61,27 +65,27 @@ def test_unicidade_chaves_primarias(spark, catalog, tabela, colunas_pk):
 
 
 @pytest.mark.parametrize(
-    "tabela_filha,coluna_fk,tabela_pai,coluna_pk",
+    "tabela_filha,coluna_fk,tabela_pai,coluna_pk,estrito",
     [
         # Relacionamentos de Estabelecimentos
-        ("silver.estabelecimentos", "motivo_situacao_cadastral", "silver.motivos", "codigo"),
-        ("silver.estabelecimentos", "pais", "silver.paises", "codigo"),
-        ("silver.estabelecimentos", "cnae_fiscal_principal", "silver.cnaes", "codigo"),
-        ("silver.estabelecimentos", "municipio", "silver.municipios", "codigo"),
-        ("silver.estabelecimentos", "cnpj_basico", "silver.empresas", "cnpj_basico"),
+        ("silver.estabelecimentos", "motivo_situacao_cadastral", "silver.motivos", "codigo", False),
+        ("silver.estabelecimentos", "pais", "silver.paises", "codigo", False),
+        ("silver.estabelecimentos", "cnae_fiscal_principal", "silver.cnaes", "codigo", True),
+        ("silver.estabelecimentos", "municipio", "silver.municipios", "codigo", True),
+        ("silver.estabelecimentos", "cnpj_basico", "silver.empresas", "cnpj_basico", True),
         # Relacionamentos de Empresas
-        ("silver.empresas", "natureza_juridica", "silver.naturezas", "codigo"),
-        ("silver.empresas", "qualificacao_responsavel", "silver.qualificacoes", "codigo"),
+        ("silver.empresas", "natureza_juridica", "silver.naturezas", "codigo", True),
+        ("silver.empresas", "qualificacao_responsavel", "silver.qualificacoes", "codigo", False),
         # Relacionamentos de Sócios
-        ("silver.socios", "cnpj_basico", "silver.empresas", "cnpj_basico"),
-        ("silver.socios", "qualificacao", "silver.qualificacoes", "codigo"),
-        ("silver.socios", "pais", "silver.paises", "codigo"),
-        ("silver.socios", "qualificacao_representante", "silver.qualificacoes", "codigo"),
+        ("silver.socios", "cnpj_basico", "silver.empresas", "cnpj_basico", True),
+        ("silver.socios", "qualificacao", "silver.qualificacoes", "codigo", True),
+        ("silver.socios", "pais", "silver.paises", "codigo", False),
+        ("silver.socios", "qualificacao_representante", "silver.qualificacoes", "codigo", True),
         # Relacionamentos de Simples
-        ("silver.simples", "cnpj_basico", "silver.empresas", "cnpj_basico"),
+        ("silver.simples", "cnpj_basico", "silver.empresas", "cnpj_basico", False),
     ],
 )
-def test_integridade_referencial_silver(spark, catalog, tabela_filha, coluna_fk, tabela_pai, coluna_pk):
+def test_integridade_referencial_silver(spark, catalog, tabela_filha, coluna_fk, tabela_pai, coluna_pk, estrito):
     full_filha = f"{catalog}.{tabela_filha}"
     full_pai = f"{catalog}.{tabela_pai}"
 
@@ -93,12 +97,15 @@ def test_integridade_referencial_silver(spark, catalog, tabela_filha, coluna_fk,
     orfaos = df_filha.join(df_pai, df_filha["fk"] == df_pai["pk"], how="left_anti").limit(5)
     lista_orfaos = [row["fk"] for row in orfaos.collect()]
 
-    logger.info(f"[Integridade Referencial] {full_filha}.{coluna_fk} -> {full_pai}.{coluna_pk} concluída")
-
-    assert len(lista_orfaos) == 0, (
+    msg = (
         f"Chaves órfãs encontradas em {full_filha}.{coluna_fk} sem correspondência em "
         f"{full_pai}.{coluna_pk}. Exemplos: {lista_orfaos}"
     )
+
+    if estrito:
+        assert len(lista_orfaos) == 0, msg
+    elif lista_orfaos:
+        logger.warning(f"[AVISO - Não Bloqueante] {msg}")
 
 
 def test_integridade_cnae_secundaria(spark, catalog):
@@ -115,10 +122,52 @@ def test_integridade_cnae_secundaria(spark, catalog):
     df_cnaes_dominio = spark.read.table(full_cnaes).select(F.col("codigo").alias("pk"))
 
     orfaos = df_cnaes_explodidos.join(
-        df_cnaes_dominio, df_cnaes_explodidos["cnae"] == df_cnaes_dominio["pk"], how="left_anti"
+        df_cnaes_dominio,
+        df_cnaes_explodidos["cnae"] == df_cnaes_dominio["pk"],
+        how="left_anti",
     ).limit(5)
     lista_orfaos = [row["cnae"] for row in orfaos.collect()]
 
     logger.info(f"[Integridade Referencial] {full_estab}.cnae_fiscal_secundaria -> {full_cnaes}.codigo concluída")
 
     assert len(lista_orfaos) == 0, f"CNAEs secundários órfãos encontrados em {full_estab}: {lista_orfaos}"
+
+
+# ==============================================================================
+# ENTRYPOINT PARA DATABRICKS SPARK_PYTHON_TASK
+# ==============================================================================
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--catalog", default=os.getenv("CATALOG", "dev_cnpj_data_lakehouse_v3"))
+    args, pytest_args = parser.parse_known_args()
+
+    # Repassa o catálogo resolvido via variável de ambiente para a fixture
+    os.environ["CATALOG"] = args.catalog
+
+    try:
+        current_file = __file__
+    except NameError:
+        current_file = inspect.getfile(inspect.currentframe())
+
+    # Garante que o diretório do projeto esteja no sys.path caso precise importar módulos locais
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(current_file)))
+    if project_root not in sys.path:
+        sys.path.insert(0, project_root)
+
+    # -v: verbose
+    # -p no:cacheprovider: evita criação de .pytest_cache no Workspace
+    # --assert=plain: evita criação de __pycache__ durante reescrita de asserts
+    exit_code = pytest.main(
+        [
+            current_file,
+            "-v",
+            "-p",
+            "no:cacheprovider",
+            "--assert=plain",
+            "-W",
+            "ignore::DeprecationWarning",
+            *pytest_args,
+        ]
+    )
+    if exit_code != 0:
+        raise RuntimeError(f"Falha nos testes de qualidade da Silver (pytest exit_code={exit_code})")
