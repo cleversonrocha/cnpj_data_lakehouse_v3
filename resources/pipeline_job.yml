@@ -1,42 +1,42 @@
 resources:
   pipelines:
-    bronze_pipeline:
-      name: "[${bundle.target}] Bronze Pipeline"
-      catalog: "${var.catalog}"
-      schema: "bronze"
+    cnpj_bronze_pipeline:
+        name: "[${bundle.target}] CNPJ Bronze Pipeline"
+        catalog: ${var.catalog}
+        schema: bronze
+        serverless: true
+        configuration:
+          OUTPUT_FOLDER: "/Volumes/${var.catalog}/bronze/raw/${var.year_month}"
+          BRONZE_SCHEMA: "bronze"
+        libraries:
+          - file:
+              path: ../src/transformations/ingest_bronze.py
+
+    cnpj_silver_pipeline:
+      name: "[${bundle.target}] CNPJ Silver Pipeline"
+      catalog: ${var.catalog}
+      schema: silver
       serverless: true
       configuration:        
-        OUTPUT_FOLDER: "/Volumes/${var.catalog}/bronze/raw/${var.year_month}"
-      libraries:
-        - file:
-            path: ../src/transformations/ingest_bronze_data.py
-
-    silver_pipeline:
-      name: "[${bundle.target}] Silver Pipeline"
-      catalog: "${var.catalog}"
-      schema: "silver"
-      serverless: true      
+        BRONZE_SCHEMA: "bronze"
+        SILVER_SCHEMA: "silver"
       libraries:
         - file:
             path: ../src/transformations/ingest_silver_data.py
 
-    intermediate_pipeline:
-      name: "[${bundle.target}] Intermediate Pipeline"
-      catalog: "${var.catalog}"
-      schema: "silver"
-      serverless: true      
-      libraries:
-        - file:
-            path: ../src/transformations/ingest_intermediate_data.py
-
-    gold_pipeline:
-      name: "[${bundle.target}] Gold Pipeline"
-      catalog: "${var.catalog}"   
-      schema: "gold"   
+    cnpj_gold_pipeline:
+      name: "[${bundle.target}] CNPJ Gold Pipeline"
+      catalog: ${var.catalog}
+      schema: gold
       serverless: true
-      libraries:
+      configuration:                
+        SILVER_SCHEMA: "silver"        
+        GOLD_SCHEMA: "gold"
+      libraries:        
         - file:
-            path: ../src/transformations/ingest_gold_data.sql
+            path: ../src/transformations/ingest_intermediate.py
+        - file:
+            path: ../src/transformations/ingest_gold.py
 
   jobs:
     pipeline_job:
@@ -47,52 +47,48 @@ resources:
         on_success:
           - "cleverson.rocha82@gmail.com"
         on_failure:
-          - "cleverson.rocha82@gmail.com"       
+          - "cleverson.rocha82@gmail.com"
 
       tasks:
-        - task_key: download_data          
+        - task_key: download_data
           environment_key: default
-          notebook_task:            
-            notebook_path: ../src/download_data.ipynb            
-            base_parameters:              
-              TARGET_DIR: ${var.target_dir}              
+          notebook_task:
+            notebook_path: ../src/download_data.ipynb
+            base_parameters:
+              TARGET_DIR: ${var.target_dir}
               OUTPUT_FOLDER: "/Volumes/${var.catalog}/bronze/raw/${var.year_month}"
 
-        - task_key: ingest_bronze_data
+        - task_key: run_cnpj_bronze_pipeline
           depends_on:
             - task_key: download_data
+          max_retries: 0
           pipeline_task:
-            pipeline_id: ${resources.pipelines.bronze_pipeline.id}                            
+            pipeline_id: ${resources.pipelines.cnpj_bronze_pipeline.id}
+            full_refresh: false
 
-        - task_key: ingest_silver_data
+        - task_key: run_cnpj_silver_pipeline
           depends_on:
-            - task_key: ingest_bronze_data
+            - task_key: run_cnpj_bronze_pipeline          
+          max_retries: 0
           pipeline_task:
-            pipeline_id: ${resources.pipelines.silver_pipeline.id}    
+            pipeline_id: ${resources.pipelines.cnpj_silver_pipeline.id}
+            full_refresh: false
 
-        - task_key: run_silver_tests
+        - task_key: run_test_silver_quality
           depends_on:
-            - task_key: ingest_silver_data
+            - task_key: run_cnpj_silver_pipeline
+          max_retries: 0
           environment_key: default
-          python_wheel_task:
-            package_name: pytest
-            entry_point: pytest
-            parameters:
-              - "--rootdir=."
-              - "../tests/test_silver_quality.py"
+          spark_python_task:
+            python_file: "../tests/test_silver_quality.py" 
 
-        - task_key: ingest_intermediate_data
+        - task_key: run_cnpj_gold_pipeline
           depends_on:
-            - task_key: run_silver_tests
+            - task_key: run_test_silver_quality
+          max_retries: 0
           pipeline_task:
-            pipeline_id: ${resources.pipelines.intermediate_pipeline.id}    
-
-        - task_key: ingest_gold_data                    
-          depends_on:
-            - task_key: ingest_intermediate_data
-          pipeline_task:
-            pipeline_id: ${resources.pipelines.gold_pipeline.id}    
-             
+            pipeline_id: ${resources.pipelines.cnpj_gold_pipeline.id}    
+            full_refresh: false         
 
       environments:
         - environment_key: default
